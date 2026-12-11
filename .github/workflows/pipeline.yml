@@ -1,10 +1,13 @@
 name: Deploy Workflow
 on: deployment
 jobs:
-  # One job serves every environment: everything environment-specific comes from the deployment event,
-  # so environments added in Console after project creation need no workflow change.
-  deploy:
-    name: Deploy to ${{ github.event.deployment.environment }} environment
+  # Console renders this file at project creation: one job per project environment, each reading the
+  # cluster credentials from the GitHub secrets named in the environment's cluster.kubeContextVariables
+  # (Company › Project Default Configuration), or from KUBE_URL, KUBE_TOKEN and KUBE_CA_PEM when none are set.
+%#project.environments%
+  deploy-%envId%:
+    name: Deploy to %envId% environment
+    if: github.event.deployment.environment == '%envId%'
     concurrency: ${{ github.event.deployment.environment }}
     permissions:
       deployments: write
@@ -34,7 +37,12 @@ jobs:
           KUBE_NAMESPACE: ${{ github.event.deployment.payload.variables.KUBE_NAMESPACE }}
           ENVIRONMENT_PREFIX: ${{ github.event.deployment.environment }}_
           DESTINATION_PATH: ${{ github.workspace }}/interpolated-files
+          %#cluster.kubeContextVariables.KUBE_CA_PEM%
+          KUBE_CA_PEM: ${{ secrets.%cluster.kubeContextVariables.KUBE_CA_PEM% }}
+          %/cluster.kubeContextVariables.KUBE_CA_PEM%
+          %^cluster.kubeContextVariables.KUBE_CA_PEM%
           KUBE_CA_PEM: ${{ secrets.KUBE_CA_PEM }}
+          %/cluster.kubeContextVariables.KUBE_CA_PEM%
         run: |
           # Export only non-sensitive variables to GITHUB_ENV
           echo "KUBE_NAMESPACE=${KUBE_NAMESPACE}" >> $GITHUB_ENV
@@ -76,8 +84,18 @@ jobs:
         env:
           DEPLOY_TYPE: ${{ github.event.deployment.payload.variables.DEPLOY_TYPE }}
           FORCE_DEPLOY_WHEN_NO_SEMVER: ${{ github.event.deployment.payload.variables.FORCE_DEPLOY_WHEN_NO_SEMVER }}
+          %#cluster.kubeContextVariables.KUBE_URL%
+          KUBE_URL: ${{ secrets.%cluster.kubeContextVariables.KUBE_URL% }}
+          %/cluster.kubeContextVariables.KUBE_URL%
+          %^cluster.kubeContextVariables.KUBE_URL%
           KUBE_URL: ${{ secrets.KUBE_URL }}
+          %/cluster.kubeContextVariables.KUBE_URL%
+          %#cluster.kubeContextVariables.KUBE_TOKEN%
+          KUBE_TOKEN: ${{ secrets.%cluster.kubeContextVariables.KUBE_TOKEN% }}
+          %/cluster.kubeContextVariables.KUBE_TOKEN%
+          %^cluster.kubeContextVariables.KUBE_TOKEN%
           KUBE_TOKEN: ${{ secrets.KUBE_TOKEN }}
+          %/cluster.kubeContextVariables.KUBE_TOKEN%
         run: |
           mlp deploy --wait=false --ensure-namespace=false --server "${KUBE_URL}" --certificate-authority "/tmp/ca.pem" --token "${KUBE_TOKEN}" --deploy-type "${DEPLOY_TYPE}" --force-deploy-when-no-semver="${FORCE_DEPLOY_WHEN_NO_SEMVER}" -f "${DESTINATION_PATH}" -n "${KUBE_NAMESPACE}"
       - name: Cleanup sensitive files
@@ -114,3 +132,27 @@ jobs:
               state: process.env.DEPLOYMENT_STATE,
               log_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/commit/${context.sha}/checks`,
             })
+%/project.environments%
+  # Environments added in Console after project creation have no job of their own: the deploy fails
+  # instead of guessing a cluster. Add a job for the new environment to this file.
+  unknown-environment:
+    name: No deploy job for ${{ github.event.deployment.environment }} environment
+    if: %#project.environments%github.event.deployment.environment != '%envId%' && %/project.environments%true
+    permissions:
+      deployments: write
+    runs-on: ubuntu-latest
+    steps:
+      - name: Update deployment status (failure)
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const environment = context.payload.deployment.environment
+            await github.rest.repos.createDeploymentStatus({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              deployment_id: context.payload.deployment.id,
+              state: 'failure',
+              description: `No deploy job for environment ${environment} in .github/workflows/pipeline.yml`.slice(0, 140),
+              log_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
+            })
+            core.setFailed(`No deploy job for environment ${environment}: add one to .github/workflows/pipeline.yml`)
